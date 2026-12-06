@@ -93,6 +93,7 @@ func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error)
 			return nil, err
 		}
 		res.Request = current
+		probeExchangeJSON(current.Context(), res)
 		retry, err := h.runExchangeHook(next, res, attempt, replay)
 		if err != nil {
 			if replay {
@@ -102,7 +103,7 @@ func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error)
 			_ = res.Body.Close()
 			return nil, err
 		}
-		permitted := replay && attempt < 2 && replaySafe(current.Method, next) && next.ContentLength <= proxyReplayLimit
+		permitted := replay && replaySafe(current.Method, next) && next.ContentLength <= proxyReplayLimit
 		if !retry || !permitted {
 			_ = next.Body.Close()
 			if replay {
@@ -184,7 +185,7 @@ func (h *proxyHandler) runExchangeHook(next *http.Request, res *http.Response, a
 	_ = req.Set("attempt", attempt)
 	_ = req.Set("retryCount", attempt-1)
 	_ = req.Set("replayAvailable", replay)
-	_ = req.Set("canRetry", replay && attempt < 2 && idempotentMethod(next.Method))
+	_ = req.Set("canRetry", replay && idempotentMethod(next.Method))
 	_ = req.Set("allowNonIdempotentReplay", false)
 	state.unavailable = !replay
 

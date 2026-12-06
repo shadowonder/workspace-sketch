@@ -45,7 +45,7 @@ func TestExchangeRetryTransformsAndDebug(t *testing.T) {
      req.body=JSON.stringify({next:true});
      res.body='discard'; return true;
    }
-   if(req.canRetry) throw Error('limit');
+   if(req.canRetry) throw Error('POST must authorize each retry');
    req.setHeader('X-Next','ignored');res.status=202;res.body='selected';res.addHeader('Set-Cookie','c=3');return false;
  }
  function onResponse(res){
@@ -80,10 +80,10 @@ func TestExchangeDecisionsAndSafety(t *testing.T) {
 	}{
 		{"absent", "GET", "", `function onResponse(r){}`, 1, 401},
 		{"false", "GET", "", `function onExchange(q,r){q.path='/ignored';return false}`, 1, 401},
-		{"true-limit", "GET", "", `function onExchange(q,r){return true}`, 2, 401},
+		{"true-limit", "GET", "", `function onExchange(q,r){return q.attempt<4}`, 4, 401},
 		{"method-change-denied", "GET", "", `function onExchange(q,r){q.method="POST";return true}`, 1, 401},
 		{"post-denied", "POST", "json", `function onExchange(q,r){return true}`, 1, 401},
-		{"post-authorized", "POST", "json", `function onExchange(q,r){q.allowNonIdempotentReplay=true;return true}`, 2, 401},
+		{"post-authorized", "POST", "json", `function onExchange(q,r){q.allowNonIdempotentReplay=true;return q.attempt<4}`, 4, 401},
 		{"oversized", "PUT", strings.Repeat("x", proxyReplayLimit+1), `function onExchange(q,r){if(q.replayAvailable)throw Error('available');return true}`, 1, 401},
 		{"invalid", "GET", "", `function onExchange(q,r){return 1}`, 1, 500},
 		{"undefined", "GET", "", `function onExchange(q,r){}`, 1, 500},
@@ -353,5 +353,133 @@ func TestExchangeStopDuringSnapshot(t *testing.T) {
 	s.Stop()
 	if time.Since(started) > time.Second {
 		t.Fatal("Stop waited for a slow snapshot")
+	}
+}
+
+func TestExchangeUnknownLengthGatewayRetry(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		n := attempts.Add(1)
+		if string(body) != "payload" || (n > 1 && r.Header.Get("X-Retry") != fmt.Sprint(n)) {
+			t.Errorf("attempt %d body %q header %q", n, body, r.Header.Get("X-Retry"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Original", "kept")
+		if n < 5 {
+			w.WriteHeader(400)
+			w.(http.Flusher).Flush()
+			fmt.Fprint(w, `{"error":{"code":"invalid_encrypted_content"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	s, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `
+ function onExchange(req,resp){
+  if (!resp.bodyAvailable) throw Error('small JSON unavailable');
+  if (resp.status===400 && JSON.parse(resp.body).error.code==='invalid_encrypted_content') {
+   req.allowNonIdempotentReplay=true;
+   req.setHeader('X-Retry',String(req.attempt+1));
+   return true;
+  }
+  resp.setHeader('X-Final','selected'); return false;
+ }`})
+	got := hookDo(t, "POST", addr+"/", "payload")
+	if attempts.Load() != 5 || got.status != 200 || got.body != `{"ok":true}` || got.header.Get("X-Final") != "selected" {
+		t.Fatalf("attempts=%d result=%+v", attempts.Load(), got)
+	}
+	if len(s.Status().Activity) != 1 || s.Status().Activity[0].Status != 200 {
+		t.Fatal("activity")
+	}
+}
+
+func TestExchangeUnlimitedStopsOnCancel(t *testing.T) {
+	var attempts atomic.Int32
+	entered := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"retry":true}`)
+	}))
+	defer upstream.Close()
+	s, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onExchange(q,r){return true}`})
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, "GET", addr+"/", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, _ := http.DefaultClient.Do(req)
+		if res != nil {
+			res.Body.Close()
+		}
+	}()
+	<-entered
+	deadline := time.Now().Add(2 * time.Second)
+	for attempts.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if attempts.Load() < 3 {
+		cancel()
+		t.Fatal("retry stopped prematurely")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("cancel stuck")
+	}
+	s.Stop()
+}
+
+func TestExchangeUnknownLengthOversizeAndSlowForward(t *testing.T) {
+	for _, slow := range []bool{false, true} {
+		t.Run(fmt.Sprint(slow), func(t *testing.T) {
+			body := strings.Repeat("x", proxyResponseBodyLimit+100)
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.(http.Flusher).Flush()
+				if slow {
+					fmt.Fprint(w, "first")
+					w.(http.Flusher).Flush()
+					<-release
+					fmt.Fprint(w, "rest")
+				} else {
+					fmt.Fprint(w, body)
+				}
+			}))
+			defer upstream.Close()
+			_, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onExchange(q,r){if(r.bodyAvailable)throw Error('unexpected body');return false}`})
+			req, _ := http.NewRequest("GET", addr+"/", nil)
+			started := time.Now()
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if slow {
+				if time.Since(started) > time.Second {
+					t.Fatal("stream headers delayed")
+				}
+				close(release)
+			}
+			got, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := body
+			if slow {
+				want = "firstrest"
+			}
+			if string(got) != want {
+				t.Fatalf("body size %d", len(got))
+			}
+		})
 	}
 }
