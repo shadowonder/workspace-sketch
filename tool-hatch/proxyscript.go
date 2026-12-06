@@ -41,17 +41,17 @@ type scriptFailure struct {
 func (f *scriptFailure) Error() string { return f.message }
 
 // proxyScript is the compiled, immutable Program plus the optional hooks it
-// defines. Neither hook defined means plain forwarding.
+// defines. No hooks defined means plain forwarding.
 type proxyScript struct {
-	program               *goja.Program
-	onRequest, onResponse bool
+	program                           *goja.Program
+	onRequest, onResponse, onExchange bool
 }
 
-const proxyHookOnly = "only available while onRequest or onResponse runs"
+const proxyHookOnly = "only available while onRequest, onExchange or onResponse runs"
 
 // compileProxyScript returns nil for an empty script (plain forwarding). Otherwise
 // it compiles once and runs the top level in a throwaway runtime to find the
-// optional onRequest/onResponse hooks; a hook that is defined but not a function
+// optional onRequest/onExchange/onResponse hooks; a hook that is defined but not a function
 // is an error. The compiled Program is immutable and shared; every hook call runs
 // it in its own Runtime, so no Runtime is used concurrently.
 func compileProxyScript(src string, log func(level, message string)) (*proxyScript, error) {
@@ -73,7 +73,7 @@ func compileProxyScript(src string, log func(level, message string)) (*proxyScri
 		return nil, err
 	}
 	script := &proxyScript{program: program}
-	for name, found := range map[string]*bool{"onRequest": &script.onRequest, "onResponse": &script.onResponse} {
+	for name, found := range map[string]*bool{"onRequest": &script.onRequest, "onResponse": &script.onResponse, "onExchange": &script.onExchange} {
 		hook, err := p.hook(name)
 		if err != nil {
 			return nil, err
@@ -190,8 +190,20 @@ func runProxyScript(parent context.Context, script *proxyScript, client *http.Cl
 	if err != nil {
 		return &scriptFailure{http.StatusInternalServerError, err.Error()}
 	}
+	state, req, initialPath := p.requestObject(out)
+
+	if err := p.callHook("onRequest", req); err != nil {
+		if state.tooLarge {
+			return &scriptFailure{http.StatusRequestEntityTooLarge, "Request body exceeds the 10 MiB script limit."}
+		}
+		return &scriptFailure{http.StatusInternalServerError, err.Error()}
+	}
+	return state.apply(req.Get("method").String(), req.Get("path").String(), initialPath)
+}
+
+func (p *proxyRuntime) requestObject(out *http.Request) (*scriptRequest, *goja.Object, string) {
 	rt := p.rt
-	state := &scriptRequest{req: out}
+	state := &scriptRequest{req: out, limit: proxyBodyLimit}
 	req := rt.NewObject()
 	initialPath := out.URL.EscapedPath()
 	_ = req.Set("method", out.Method)
@@ -213,10 +225,13 @@ func runProxyScript(parent context.Context, script *proxyScript, client *http.Cl
 		return rt.ToValue(string(state.body))
 	})
 	setter := rt.ToValue(func(call goja.FunctionCall) goja.Value {
+		if state.unavailable {
+			panic(rt.NewTypeError("req.body is unavailable for replay"))
+		}
 		value := call.Argument(0).String()
-		if len(value) > proxyBodyLimit {
+		if len(value) > state.limit {
 			state.tooLarge = true
-			panic(rt.NewGoError(errors.New("request body exceeds the 10 MiB script limit")))
+			panic(rt.NewGoError(fmt.Errorf("request body exceeds the %d MiB script limit", state.limit>>20)))
 		}
 		// Drain the original body first so it is not left half-read.
 		if err := state.readBody(); err != nil {
@@ -227,13 +242,7 @@ func runProxyScript(parent context.Context, script *proxyScript, client *http.Cl
 	})
 	_ = req.DefineAccessorProperty("body", getter, setter, goja.FLAG_FALSE, goja.FLAG_TRUE)
 
-	if err := p.callHook("onRequest", req); err != nil {
-		if state.tooLarge {
-			return &scriptFailure{http.StatusRequestEntityTooLarge, "Request body exceeds the 10 MiB script limit."}
-		}
-		return &scriptFailure{http.StatusInternalServerError, err.Error()}
-	}
-	return state.apply(req.Get("method").String(), req.Get("path").String(), initialPath)
+	return state, req, initialPath
 }
 
 // settledPromise supports async hooks: microtasks have already run, so the
@@ -254,6 +263,8 @@ func settledPromise(name string, result goja.Value) error {
 
 type scriptRequest struct {
 	req                         *http.Request
+	limit                       int
+	unavailable                 bool
 	query                       url.Values
 	queryDirty                  bool
 	body                        []byte
@@ -269,6 +280,9 @@ func (s *scriptRequest) queryValues() url.Values {
 }
 
 func (s *scriptRequest) readBody() error {
+	if s.unavailable {
+		return errors.New("req.body is unavailable for replay")
+	}
 	if s.bodyRead {
 		return nil
 	}
@@ -276,13 +290,13 @@ func (s *scriptRequest) readBody() error {
 	if s.req.Body == nil || s.req.Body == http.NoBody {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(s.req.Body, proxyBodyLimit+1))
+	data, err := io.ReadAll(io.LimitReader(s.req.Body, int64(s.limit)+1))
 	if err != nil {
 		return errors.New("could not read the request body")
 	}
-	if len(data) > proxyBodyLimit {
+	if len(data) > s.limit {
 		s.tooLarge = true
-		return errors.New("request body exceeds the 10 MiB script limit")
+		return fmt.Errorf("request body exceeds the %d MiB script limit", s.limit>>20)
 	}
 	s.body = data
 	return nil
@@ -308,6 +322,9 @@ func (s *scriptRequest) apply(method, path, initialPath string) error {
 	}
 	if s.bodyRead {
 		body := s.body
+		if s.req.Body != nil {
+			_ = s.req.Body.Close()
+		}
 		s.req.Body = io.NopCloser(bytes.NewReader(body))
 		s.req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 		s.req.ContentLength = int64(len(body))

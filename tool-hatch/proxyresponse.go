@@ -32,6 +32,15 @@ func runResponseHook(parent context.Context, script *proxyScript, client *http.C
 	if err != nil {
 		return &scriptFailure{http.StatusInternalServerError, err.Error()}
 	}
+	state, object := p.responseObject(res)
+
+	if err := p.callHook("onResponse", object); err != nil {
+		return &scriptFailure{http.StatusInternalServerError, err.Error()}
+	}
+	return state.apply(object.Get("status"))
+}
+
+func (p *proxyRuntime) responseObject(res *http.Response) (*scriptResponse, *goja.Object) {
 	rt := p.rt
 	state := &scriptResponse{res: res, unavailable: responseBodyUnavailable(res)}
 	object := rt.NewObject()
@@ -66,16 +75,14 @@ func runResponseHook(parent context.Context, script *proxyScript, client *http.C
 	})
 	_ = object.DefineAccessorProperty("body", getter, setter, goja.FLAG_FALSE, goja.FLAG_TRUE)
 
-	if err := p.callHook("onResponse", object); err != nil {
-		return &scriptFailure{http.StatusInternalServerError, err.Error()}
-	}
-	return state.apply(object.Get("status"))
+	return state, object
 }
 
 type scriptResponse struct {
 	res               *http.Response
 	unavailable       string // why res.body cannot be used; "" when it can
 	body              []byte
+	originalBody      []byte
 	bodyRead, bodySet bool
 	readFailed        bool // a caught read error must not forward an empty body
 }
@@ -94,7 +101,7 @@ func (s *scriptResponse) readBody() error {
 		s.readFailed = true
 		return errors.New("res.body: could not read the upstream response body")
 	}
-	s.body = data
+	s.body, s.originalBody = data, data
 	return nil
 }
 

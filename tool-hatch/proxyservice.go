@@ -473,7 +473,7 @@ func newProxyHandler(route proxyRoute, script *proxyScript, shared *proxyContext
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host = route.target.Scheme, route.target.Host
 			pr.Out.Host = route.target.Host
-			if ex := exchangeOf(pr.Out.Context()); ex != nil && ex.capture != nil {
+			if ex := exchangeOf(pr.Out.Context()); ex != nil && ex.capture != nil && (script == nil || !script.onExchange) {
 				svc.captureRequest(ex.capture, pr.Out)
 			}
 		},
@@ -513,11 +513,28 @@ func newProxyHandler(route proxyRoute, script *proxyScript, shared *proxyContext
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
+	if script != nil && script.onExchange {
+		h.proxy.Transport = &exchangeTransport{base: transport, h: h, slots: make(chan struct{}, proxyReplaySlots)}
+	}
 	return h
 }
 
 func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	if h.script != nil && h.script.onExchange {
+		// Stop/client cancellation must also interrupt a bounded replay snapshot
+		// waiting for bytes from a slow client.
+		readStopped := make(chan struct{})
+		stopRead := context.AfterFunc(r.Context(), func() {
+			defer close(readStopped)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		})
+		defer func() {
+			if !stopRead() {
+				<-readStopped
+			}
+		}()
+	}
 	ticket := h.svc.admit(h.run) // Debug is sampled when the request arrives
 	recorder := &statusRecorder{ResponseWriter: w}
 	out := r.Clone(r.Context())

@@ -37,6 +37,12 @@ function onRequest(req) {
   // req.setHeader('Authorization', 'Bearer ' + token);
 }
 
+// function onExchange(req, res) {
+//   // Called after headers, before forwarding. At most two upstream attempts.
+//   // Retry only when your application permits replay; POST needs explicit authorization.
+//   return false;
+// }
+
 // function onResponse(res) {
 //   // Example: forget a token the upstream rejected; this 401 is still returned (no automatic retry).
 //   if (res.status === 401) context.delete('token');

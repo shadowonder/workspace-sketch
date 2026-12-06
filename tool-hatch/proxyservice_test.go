@@ -121,7 +121,7 @@ func TestCompileProxyScriptValidation(t *testing.T) {
 		"var onResponse = {}; function onRequest(){}":                      "onResponse must be a function",
 		"var onRequest = null;":                                            "onRequest must be a function",
 		"throw new Error('boom'); function onRequest(){}":                  "boom",
-		"http.request({url:'http://127.0.0.1:1'}); function onRequest(){}": "only available while onRequest or onResponse runs",
+		"http.request({url:'http://127.0.0.1:1'}); function onRequest(){}": "only available while onRequest, onExchange or onResponse runs",
 		"while (true) {} function onRequest(){}":                           "time limit",
 	} {
 		if _, err := compileProxyScript(script, nil); err == nil || !strings.Contains(err.Error(), want) {
