@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,12 +85,12 @@ func TestExchangeDecisionsAndSafety(t *testing.T) {
 		{"method-change-denied", "GET", "", `function onExchange(q,r){q.method="POST";return true}`, 1, 401},
 		{"post-denied", "POST", "json", `function onExchange(q,r){return true}`, 1, 401},
 		{"post-authorized", "POST", "json", `function onExchange(q,r){q.allowNonIdempotentReplay=true;return q.attempt<4}`, 4, 401},
-		{"oversized", "PUT", strings.Repeat("x", proxyReplayLimit+1), `function onExchange(q,r){if(q.replayAvailable)throw Error('available');return true}`, 1, 401},
+		{"oversized", "PUT", strings.Repeat("x", proxyReplayDefaultMiB*proxyReplayMiB+1), `function onExchange(q,r){if(q.replayAvailable)throw Error('available');return true}`, 1, 401},
 		{"invalid", "GET", "", `function onExchange(q,r){return 1}`, 1, 500},
 		{"undefined", "GET", "", `function onExchange(q,r){}`, 1, 500},
 		{"promise", "GET", "", `async function onExchange(q,r){return true}`, 1, 500},
 		{"throw", "GET", "", `function onExchange(q,r){throw Error('fixture')}`, 1, 500},
-		{"unavailable-body", "POST", strings.Repeat("x", proxyReplayLimit+1), `function onExchange(q,r){q.body='bad';return true}`, 1, 500},
+		{"unavailable-body", "POST", strings.Repeat("x", proxyReplayDefaultMiB*proxyReplayMiB+1), `function onExchange(q,r){q.body='bad';return true}`, 1, 500},
 		{"denied-response-edits", "POST", "json", `function onExchange(q,r){r.status=201;r.body='changed';r.setHeader('X-Changed','yes');return true}`, 1, 401},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -481,5 +482,91 @@ func TestExchangeUnknownLengthOversizeAndSlowForward(t *testing.T) {
 				t.Fatalf("body size %d", len(got))
 			}
 		})
+	}
+}
+
+func TestReplayLimitEnvironment(t *testing.T) {
+	t.Setenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB", "10")
+	if got := proxyReplayLimitFromEnv(); got != 10*proxyReplayMiB {
+		t.Fatal(got)
+	}
+	os.Unsetenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB")
+	if got := proxyReplayLimitFromEnv(); got != 10*proxyReplayMiB {
+		t.Fatal(got)
+	}
+	for _, c := range []struct {
+		value string
+		want  int
+	}{
+		{"20", 20}, {"50", 50}, {"1", 1}, {"0", 10}, {"-1", 10}, {"65", 10}, {"bad", 10}, {"1.5", 10}, {"", 10}, {"999999999999999999999999", 10},
+	} {
+		t.Setenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB", c.value)
+		if got := proxyReplayLimitFromEnv(); got != c.want*proxyReplayMiB {
+			t.Fatalf("%q => %d", c.value, got)
+		}
+	}
+}
+
+func TestReplayConfiguredAboveOldLimit(t *testing.T) {
+	t.Setenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB", "2")
+	payload := strings.Repeat("x", (1<<20)+100)
+	var count atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		n := count.Add(1)
+		if len(b) != len(payload)+1 || b[len(b)-1] != '!' {
+			t.Errorf("attempt %d body length %d", n, len(b))
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+	_, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onRequest(q){q.body=q.body+'!'} function onExchange(q,r){if(q.attempt===1){if(!q.replayAvailable)throw Error('not replayable');return true}return false}`})
+	got := hookDo(t, "PUT", addr+"/", payload)
+	if got.status != 200 || count.Load() != 2 {
+		t.Fatalf("status %d attempts %d", got.status, count.Load())
+	}
+}
+
+func TestReplayConfiguredLimitDeniesOversizeAndEdits(t *testing.T) {
+	t.Setenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB", "2")
+	payload := strings.Repeat("x", 2*proxyReplayMiB+1)
+	var count atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		count.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+	_, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onExchange(q,r){if(q.replayAvailable)throw Error('oversize replay');return true}`})
+	got := hookDo(t, "PUT", addr+"/", payload)
+	if got.status != 200 || count.Load() != 1 {
+		t.Fatalf("status %d attempts %d", got.status, count.Load())
+	}
+	// A body that becomes too large only in onExchange uses the same 2 MiB cap.
+	_, addr = startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onExchange(q,r){q.body='x'.repeat(2097153);return true}`})
+	got = hookDo(t, "PUT", addr+"/", "small")
+	if got.status != 500 || !strings.Contains(got.body, "2 MiB") {
+		t.Fatalf("edit result %+v", got)
+	}
+}
+
+func TestReplayConfiguredSnapshotAboveOldLimit(t *testing.T) {
+	t.Setenv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB", "2")
+	payload := strings.Repeat("z", (1<<20)+17)
+	var count atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != payload {
+			t.Errorf("snapshot changed on attempt %d", count.Load()+1)
+		}
+		count.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+	_, addr := startProxy(t, ProxyConfig{TargetURL: upstream.URL, Script: `function onExchange(q,r){return q.attempt===1}`})
+	got := hookDo(t, "PUT", addr+"/", payload)
+	if got.status != 200 || count.Load() != 2 {
+		t.Fatalf("status %d attempts %d", got.status, count.Load())
 	}
 }

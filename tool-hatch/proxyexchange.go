@@ -4,15 +4,42 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/dop251/goja"
 )
 
-const proxyReplayLimit = 1 << 20
+const proxyReplayDefaultMiB = 10
+const proxyReplayMaxMiB = 64
+const proxyReplayMiB = 1 << 20
+
+// Invalid or excessive values fall back to the documented default. Keep the
+// cap finite because each admitted exchange may hold a full body in memory.
+func proxyReplayLimitFromEnv() int {
+	value, ok := os.LookupEnv("TOOLHATCH_PROXY_REPLAY_LIMIT_MIB")
+	if !ok {
+		return proxyReplayDefaultMiB * proxyReplayMiB
+	}
+	mib, err := strconv.Atoi(value)
+	if err != nil || mib < 1 || mib > proxyReplayMaxMiB {
+		return proxyReplayDefaultMiB * proxyReplayMiB
+	}
+	return mib * proxyReplayMiB
+}
+
+func (h *proxyHandler) replayBodyLimit() int {
+	if h.replayLimit > 0 {
+		return h.replayLimit
+	}
+	return proxyReplayDefaultMiB * proxyReplayMiB
+}
+
 const proxyReplaySlots = 16
 
 // One wrapper per running handler. Slots bound replay storage across concurrent
@@ -25,6 +52,7 @@ type exchangeTransport struct {
 
 func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error) {
 	h := t.h
+	limit := h.replayBodyLimit()
 	// Keep replay buffers off ReverseProxy's retained outbound request.
 	out = out.Clone(out.Context())
 	replay := false
@@ -34,7 +62,7 @@ func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error)
 			release()
 		}
 	}()
-	if out.Body == nil || out.Body == http.NoBody || (out.ContentLength >= 0 && out.ContentLength <= proxyReplayLimit) {
+	if out.Body == nil || out.Body == http.NoBody || (out.ContentLength >= 0 && out.ContentLength <= int64(limit)) {
 		select {
 		case t.slots <- struct{}{}:
 			release = func() { <-t.slots }
@@ -42,7 +70,7 @@ func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error)
 				replay = true
 			} else {
 				original := out.Body
-				data, err := io.ReadAll(io.LimitReader(original, proxyReplayLimit+1))
+				data, err := io.ReadAll(io.LimitReader(original, int64(limit)+1))
 				if err != nil {
 					_ = original.Close()
 					return nil, err
@@ -103,7 +131,7 @@ func (t *exchangeTransport) RoundTrip(out *http.Request) (*http.Response, error)
 			_ = res.Body.Close()
 			return nil, err
 		}
-		permitted := replay && replaySafe(current.Method, next) && next.ContentLength <= proxyReplayLimit
+		permitted := replay && replaySafe(current.Method, next) && next.ContentLength <= int64(limit)
 		if !retry || !permitted {
 			_ = next.Body.Close()
 			if replay {
@@ -181,7 +209,7 @@ func (h *proxyHandler) runExchangeHook(next *http.Request, res *http.Response, a
 		return fail(err)
 	}
 	state, req, path := p.requestObject(next)
-	state.limit = proxyReplayLimit
+	state.limit = h.replayBodyLimit()
 	_ = req.Set("attempt", attempt)
 	_ = req.Set("retryCount", attempt-1)
 	_ = req.Set("replayAvailable", replay)
@@ -216,7 +244,7 @@ func (h *proxyHandler) runExchangeHook(next *http.Request, res *http.Response, a
 		return fail(errors.New("Script error: onExchange must return true or false."))
 	}
 	if state.tooLarge {
-		return false, &scriptFailure{http.StatusRequestEntityTooLarge, "Request body exceeds the 1 MiB replay limit."}
+		return false, &scriptFailure{http.StatusRequestEntityTooLarge, fmt.Sprintf("Request body exceeds the %d MiB replay limit.", h.replayBodyLimit()/proxyReplayMiB)}
 	}
 	if !retry {
 		return false, response.apply(obj.Get("status"))

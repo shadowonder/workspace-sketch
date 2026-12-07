@@ -451,19 +451,20 @@ func (s *ProxyService) finish(ex *proxyExchange, method, path string, status int
 }
 
 type proxyHandler struct {
-	route  proxyRoute
-	script *proxyScript
-	shared *proxyContext
-	client *http.Client // script http.request calls; redirects are returned, not followed
-	proxy  *httputil.ReverseProxy
-	svc    *ProxyService
-	run    int64
-	log    func(level, message string)
+	route       proxyRoute
+	script      *proxyScript
+	replayLimit int
+	shared      *proxyContext
+	client      *http.Client // script http.request calls; redirects are returned, not followed
+	proxy       *httputil.ReverseProxy
+	svc         *ProxyService
+	run         int64
+	log         func(level, message string)
 }
 
 func newProxyHandler(route proxyRoute, script *proxyScript, shared *proxyContext, svc *ProxyService, run int64, logConsole func(level, message string)) *proxyHandler {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	h := &proxyHandler{route: route, script: script, shared: shared, svc: svc, run: run, log: logConsole,
+	h := &proxyHandler{route: route, script: script, replayLimit: proxyReplayLimitFromEnv(), shared: shared, svc: svc, run: run, log: logConsole,
 		client: &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone(),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	h.proxy = &httputil.ReverseProxy{
